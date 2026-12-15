@@ -57,6 +57,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "html-escape"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d45ed4d99334da2a2f221504e8ffc8ad09baf2a452b154465a976bfde697b004"
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -187,6 +193,7 @@ dependencies = [
 name = "watch-short-videos"
 version = "0.2.0"
 dependencies = [
+ "html-escape",
  "serde_json",
  "sha2",
  "wait-timeout",

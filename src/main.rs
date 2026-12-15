@@ -25,24 +25,6 @@ struct Transcript {
     cues: Vec<Cue>,
 }
 
-#[cfg(test)]
-fn json_string(value: &str) -> String {
-    let mut output = String::from("\"");
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            c if c <= '\u{001f}' => output.push_str(&format!("\\u{:04x}", c as u32)),
-            c => output.push(c),
-        }
-    }
-    output.push('"');
-    output
-}
-
 fn parse_time(value: &str) -> Option<f64> {
     let mut seconds = 0.0;
     let mut count = 0;
@@ -57,44 +39,6 @@ fn parse_time(value: &str) -> Option<f64> {
     }
 }
 
-fn decode_entities(value: &str) -> String {
-    let mut result = String::new();
-    let mut rest = value;
-    while let Some(index) = rest.find('&') {
-        result.push_str(&rest[..index]);
-        rest = &rest[index + 1..];
-        if let Some(end) = rest.find(';') {
-            let entity = &rest[..end];
-            let decoded = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    u32::from_str_radix(&entity[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                }
-                _ if entity.starts_with('#') => {
-                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                }
-                _ => None,
-            };
-            if let Some(character) = decoded {
-                result.push(character);
-                rest = &rest[end + 1..];
-            } else {
-                result.push('&');
-            }
-        } else {
-            result.push('&');
-        }
-    }
-    result.push_str(rest);
-    result
-}
-
 fn strip_tags(value: &str) -> String {
     let mut output = String::new();
     let mut in_tag = false;
@@ -106,10 +50,36 @@ fn strip_tags(value: &str) -> String {
             _ => (),
         }
     }
-    decode_entities(&output)
+    html_escape::decode_html_entities(&output)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn parse_vtt_block(lines: &[&str]) -> Option<Cue> {
+    if lines.is_empty()
+        || lines[0].starts_with("WEBVTT")
+        || lines[0].starts_with("NOTE")
+        || lines[0].starts_with("STYLE")
+        || lines[0].starts_with("REGION")
+    {
+        return None;
+    }
+    for index in 0..lines.len().min(2) {
+        let Some((start, remainder)) = lines[index].split_once("-->") else {
+            continue;
+        };
+        let end = remainder.split_whitespace().next().unwrap_or("");
+        let (Some(start), Some(end)) = (parse_time(start), parse_time(end)) else {
+            continue;
+        };
+        let text = strip_tags(&lines[index + 1..].join(" "));
+        if end > start && !text.is_empty() {
+            return Some(Cue { start, end, text });
+        }
+        break;
+    }
+    None
 }
 
 fn parse_vtt(data: &str) -> Vec<Cue> {
@@ -118,30 +88,19 @@ fn parse_vtt(data: &str) -> Vec<Cue> {
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     let mut cues = Vec::new();
-    for block in normalized.split("\n\n") {
-        let lines = block.lines().collect::<Vec<_>>();
-        if lines.is_empty()
-            || lines[0].starts_with("WEBVTT")
-            || lines[0].starts_with("NOTE")
-            || lines[0].starts_with("STYLE")
-            || lines[0].starts_with("REGION")
-        {
-            continue;
-        }
-        for index in 0..lines.len().min(2) {
-            let Some((start, remainder)) = lines[index].split_once("-->") else {
-                continue;
-            };
-            let end = remainder.split_whitespace().next().unwrap_or("");
-            let (Some(start), Some(end)) = (parse_time(start), parse_time(end)) else {
-                continue;
-            };
-            let text = strip_tags(&lines[index + 1..].join(" "));
-            if end > start && !text.is_empty() {
-                cues.push(Cue { start, end, text });
+    let mut block = Vec::new();
+    for line in normalized.lines() {
+        if line.trim_matches(&[' ', '\t'][..]).is_empty() {
+            if let Some(cue) = parse_vtt_block(&block) {
+                cues.push(cue);
             }
-            break;
+            block.clear();
+        } else {
+            block.push(line);
         }
+    }
+    if let Some(cue) = parse_vtt_block(&block) {
+        cues.push(cue);
     }
     cues
 }
@@ -1384,16 +1343,42 @@ mod tests {
     }
 
     #[test]
+    fn parses_cues_separated_by_whitespace_blank_lines() {
+        let cues = parse_vtt(
+            "WEBVTT\n\n00:00:00.100 --> 00:00:00.800\nFirst cue\n \t\n00:00:00.800 --> 00:00:01.500\nSecond cue\n",
+        );
+        assert_eq!(
+            cues,
+            vec![
+                Cue {
+                    start: 0.1,
+                    end: 0.8,
+                    text: "First cue".to_owned()
+                },
+                Cue {
+                    start: 0.8,
+                    end: 1.5,
+                    text: "Second cue".to_owned()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn decodes_named_and_numeric_html_entities_in_captions() {
+        let cues = parse_vtt(
+            "WEBVTT\n\n00:00:00.100 --> 00:00:01.500\nHello&nbsp;&copy;&lrm; &#x1F44B; &amp; goodbye\n",
+        );
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "Hello ©\u{200e} 👋 & goodbye");
+    }
+
+    #[test]
     fn validates_hosts_without_accepting_spoofs() {
         assert_eq!(
             platform("https://www.facebook.com/reel/42").unwrap(),
             "facebook"
         );
         assert!(platform("https://facebook.com.evil.test/reel/42").is_err());
-    }
-
-    #[test]
-    fn escapes_manifest_strings() {
-        assert_eq!(json_string("a\nb\"c"), "\"a\\nb\\\"c\"");
     }
 }
