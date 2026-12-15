@@ -60,7 +60,46 @@ def download_video(url, folder):
         return video.replace(folder / video.name)
 
 
-def extract(url, mode, output):
+def transcribe_audio(run, video, folder):
+    if not shutil.which("whisper"):
+        return None, "Local speech-to-text is unavailable. Install the local Whisper CLI to transcribe audio."
+
+    try:
+        audio_streams = json.loads(run([
+            "ffprobe", "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=index", "-of", "json", str(video),
+        ])).get("streams", [])
+    except (RuntimeError, ValueError, TypeError) as exc:
+        return None, f"Could not inspect audio. {exc}"
+    if not audio_streams:
+        return None, "The video has no audio stream to transcribe."
+
+    with TemporaryDirectory(dir=folder) as scratch:
+        audio = Path(scratch) / "audio.wav"
+        try:
+            run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(video),
+                 "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio)], timeout=180)
+            run(["whisper", str(audio), "--model", "base", "--output_format", "json",
+                 "--output_dir", scratch, "--fp16", "False", "--verbose", "False"], timeout=1800)
+            transcript = json.loads(audio.with_suffix(".json").read_text(encoding="utf-8"))
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
+            return None, f"Local speech-to-text failed. {exc}"
+
+    cues = []
+    for segment in transcript.get("segments", []):
+        try:
+            start, end = float(segment["start"]), float(segment["end"])
+            text = " ".join(str(segment.get("text", "")).split())
+            if math.isfinite(start) and math.isfinite(end) and end > start and text:
+                cues.append({"start_seconds": round(start, 3), "end_seconds": round(end, 3), "text": text})
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not cues:
+        return None, "Local speech-to-text returned no timestamped speech."
+    return {"source": "local-whisper", "language": transcript.get("language"), "cues": cues}, None
+
+
+def extract(url, mode, output, analysis="combined"):
     platform = detect_platform(url)
     missing = [binary for binary in ("yt-dlp", "ffmpeg", "ffprobe") if not shutil.which(binary)]
     if missing:
@@ -84,42 +123,52 @@ def extract(url, mode, output):
         raise RuntimeError("Video exceeds the 10-minute short-video limit")
 
     count = 8 if mode == "fast" else 24
-    frames = folder / mode
-    frames.mkdir(exist_ok=True)
     extracted = []
     with TemporaryDirectory(dir=folder) as scratch:
-        for index in range(count):
-            timestamp = (index + 0.5) * duration / count
-            target = frames / f"frame_{index:03}.jpg"
-            if not target.is_file() or not target.stat().st_size:
-                staged = Path(scratch) / target.name
-                try:
-                    run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(timestamp),
-                         "-i", str(video), "-frames:v", "1", "-vf", "scale=640:-2", str(staged)])
-                except RuntimeError as exc:
-                    raise RuntimeError(f"Could not process video frame at {timestamp:.2f}s. {exc}") from exc
-                if staged.is_file() and staged.stat().st_size:
-                    staged.replace(target)
-            if target.is_file() and target.stat().st_size:
-                extracted.append({"timestamp_seconds": round(timestamp, 2), "path": str(target)})
-        if not extracted:
-            raise RuntimeError("Could not extract any images from the video")
+        limitations = []
+        if analysis != "transcript":
+            frames = folder / mode
+            frames.mkdir(exist_ok=True)
+            for index in range(count):
+                timestamp = (index + 0.5) * duration / count
+                target = frames / f"frame_{index:03}.jpg"
+                if not target.is_file() or not target.stat().st_size:
+                    staged = Path(scratch) / target.name
+                    try:
+                        run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(timestamp),
+                             "-i", str(video), "-frames:v", "1", "-vf", "scale=640:-2", str(staged)])
+                    except RuntimeError as exc:
+                        raise RuntimeError(f"Could not process video frame at {timestamp:.2f}s. {exc}") from exc
+                    if staged.is_file() and staged.stat().st_size:
+                        staged.replace(target)
+                if target.is_file() and target.stat().st_size:
+                    extracted.append({"timestamp_seconds": round(timestamp, 2), "path": str(target)})
+            if not extracted:
+                raise RuntimeError("Could not extract any images from the video")
+            limitations.append("Uniform sampling may miss rapid changes")
 
-        limitations = ["Uniform sampling may miss rapid changes", "Speech transcription is not implemented"]
-        try:
-            captions = get_captions(run, DOWNLOADER, url, folder)
+        captions = None
+        audio_transcript = None
+        if analysis != "visual":
+            try:
+                captions = get_captions(run, DOWNLOADER, url, folder)
+                if captions is None:
+                    limitations.append("No supported WebVTT captions were available")
+            except (RuntimeError, ValueError, OSError):
+                limitations.append("Caption retrieval failed")
             if captions is None:
-                limitations.append("No supported WebVTT captions were available")
-        except (RuntimeError, ValueError, OSError):
-            captions = None
-            limitations.append("Caption retrieval failed")
+                audio_transcript, transcription_issue = transcribe_audio(run, video, folder)
+                if transcription_issue:
+                    limitations.append(transcription_issue)
+
         result = {
             "source_url": url, "platform": platform, "mode": mode,
-            "duration_seconds": duration, "video_path": str(video),
-            "frames": extracted, "audio_transcript": None,
+            "analysis": analysis, "duration_seconds": duration, "video_path": str(video),
+            "frames": extracted, "audio_transcript": audio_transcript,
             "limitations": limitations, "captions": captions,
         }
-        manifest = folder / f"context-{mode}.json"
+        manifest_name = f"context-{mode}.json" if analysis == "combined" else f"context-{analysis}-{mode}.json"
+        manifest = folder / manifest_name
         staged = Path(scratch) / manifest.name
         staged.write_text(json.dumps(result, indent=2), encoding="utf-8")
         staged.replace(manifest)
@@ -132,10 +181,12 @@ def main():
     p = sub.add_parser("extract")
     p.add_argument("url")
     p.add_argument("--mode", choices=("fast", "full"), default="fast")
+    p.add_argument("--analysis", choices=("combined", "transcript", "visual"), default="combined",
+                   help="transcript skips frame extraction; visual skips caption and audio transcription")
     p.add_argument("--output", type=Path, default=Path(".watch-short-videos-cache"))
     args = parser.parse_args()
     try:
-        print(extract(args.url, args.mode, args.output))
+        print(extract(args.url, args.mode, args.output, args.analysis))
     except (ValueError, RuntimeError, OSError) as exc:
         parser.exit(1, f"Extraction failed: {exc}\n")
 

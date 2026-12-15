@@ -1,0 +1,19 @@
+[package]
+name = "watch-short-videos"
+version = "0.2.0"
+edition = "2021"
+default-run = "watch-short-videos"
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
+wait-timeout = "0.2"
+
+[[bin]]
+name = "watch-short-videos"
+path = "src/main.rs"
+
+[[bin]]
+name = "fixture-tool"
+path = "src/bin/fixture_tool.rs"
+test = false

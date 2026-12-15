@@ -29,6 +29,10 @@ jobs:
           changelog-enabled: false
           sync-version-files: false
 
+      - name: Set up Rust for lockfile version sync
+        if: steps.plan.outputs.version-bump-type != 'none'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+
       - name: Update plugin versions
         if: steps.plan.outputs.version-bump-type != 'none'
         env:
@@ -39,6 +43,22 @@ jobs:
             mv "$RUNNER_TEMP/plugin.json" "$manifest"
             git add "$manifest"
           done
+          python - "$RELEASE_VERSION" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          version = sys.argv[1]
+          for path, section in (("pyproject.toml", "project"), ("Cargo.toml", "package")):
+              text = Path(path).read_text()
+              pattern = rf"(?ms)(^\[{section}\]\s*\n.*?^version\s*=\s*)\"[^\"]+\""
+              updated, count = re.subn(pattern, rf'\g<1>"{version}"', text, count=1)
+              if count != 1:
+                  raise SystemExit(f"Could not update [{section}] version in {path}")
+              Path(path).write_text(updated)
+          PY
+          cargo check --quiet
+          git add Cargo.lock
 
       - name: Publish release
         if: steps.plan.outputs.version-bump-type != 'none'
@@ -49,7 +69,7 @@ jobs:
           planned-version-bump-type: ${{ steps.plan.outputs.version-bump-type }}
           planned-previous-version: ${{ steps.plan.outputs.previous-version }}
           sync-version-files: true
-          version-file-paths: pyproject.toml
+          version-file-paths: pyproject.toml,Cargo.toml
           changelog-path: ./CHANGELOG.md
           commit-changelog: true
           create-release: true

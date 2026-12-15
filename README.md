@@ -3,17 +3,18 @@
 ![watch-short-videos banner with the subtitle Short videos, timestamped in Codex](<https://ghrb.waren.build/render/banner?header=watch-short-videos&subheader=Short+videos%2C+timestamped+in+Codex&bg=101E35-244872&color=F6FAFF&subheadercolor=C5DCFF&headerfont=Inter&subheaderfont=Inter&stats=false>)
 <!-- Created with GitHub Repo Banner by Waren Gonzaga: https://ghrb.waren.build -->
 
-A local Codex plugin and Python CLI for summarizing short videos. It samples frames, collects available captions, and gives Codex timestamps for what it sees and what the captions say.
+A local Codex plugin and Rust CLI for summarizing short videos. It scans media locally, samples timestamped frames, collects available captions, and can transcribe speech locally with Whisper. The Python CLI remains available as a reference and rollback path.
 
 ## ✨ Features
 
 - Extracts timestamped frames from accessible YouTube Shorts, TikToks, Instagram Reels, and Facebook Reels.
-- Prefers creator-provided WebVTT captions, then tries automatic captions. Frame extraction still works when captions are unavailable.
-- Keeps media and JSON manifests on your machine.
+- Prefers creator WebVTT captions, then automatic captions, then optional local Whisper transcription.
+- Supports combined, transcript-only, visual-only, and scan-only analysis.
+- Keeps downloaded media, frames, and JSON manifests on your machine.
 
 ## 🚀 Getting Started
 
-Install Python 3.10+, [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation), and [FFmpeg](https://ffmpeg.org/download.html) (including `ffprobe`). Make sure `python3`, `yt-dlp`, `ffmpeg`, and `ffprobe` are on your PATH. Some YouTube videos also need a [JavaScript runtime supported by yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+Install a stable Rust toolchain with Cargo, [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation), and [FFmpeg](https://ffmpeg.org/download.html), including `ffprobe`. Make sure `cargo`, `yt-dlp`, `ffmpeg`, and `ffprobe` are on your PATH. Some YouTube videos also need a [JavaScript runtime supported by yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/EJS). For the Python reference CLI, install Python 3.10+. For local speech-to-text, also install [OpenAI Whisper](https://github.com/openai/whisper) and its `whisper` command; it runs locally and downloads its multilingual `base` model on first use.
 
 Register the marketplace and install the plugin in Codex:
 
@@ -28,28 +29,40 @@ Start a new Codex chat and replace `<URL>` with a video you’re authorized to a
 
 > Use Watch Short Videos to summarize `<URL>`. Include timestamps for what you see and what the captions say.
 
-Codex reads the sampled frames and attributes caption text separately. Uniform sampling can miss quick events. The plugin uses available captions and does not transcribe audio or use browser cookies.
+Codex reads the sampled frames and attributes caption text separately. Uniform sampling can miss quick events. The plugin can use available captions or optional local Whisper transcription. It does not use browser cookies.
 
 ### Use the CLI directly
 
 From a clone of this repository, run:
 
 ```sh
-python3 -m engine.cli extract "https://www.youtube.com/shorts/VIDEO_ID"
-python3 -m engine.cli extract "VIDEO_URL" --mode full --output ./video-cache
+cargo run --quiet --bin watch-short-videos -- extract "https://www.youtube.com/shorts/VIDEO_ID"
+cargo run --quiet --bin watch-short-videos -- extract "VIDEO_URL" --mode full --output ./video-cache
+cargo run --quiet --bin watch-short-videos -- extract "VIDEO_URL" --analysis scan
 ```
 
-The CLI prints the path to a JSON manifest with the video path, duration, frame timestamps and paths, and extraction limits. If available, `captions` contains the source (`creator` or `automatic`), language, and cues with start and end times in seconds. If captions are unavailable, the field is `null`.
+The Rust CLI prints the path to a JSON manifest. It keeps media, frames and manifests in `.watch-short-videos-cache/` by default. For the Python reference, use `python3 -m engine.cli extract "VIDEO_URL"` or `python3 -m engine.cli extract "VIDEO_URL" --mode full --output ./video-cache`.
+
+### Scan before choosing an analysis
+
+`--analysis scan` reports duration, audio/video stream presence, caption-track availability advertised by yt-dlp, and ranked timestamp candidates. It samples four 64×36 grayscale frames; larger adjacent differences become visual candidates, and low-motion clips get a representative sample. Small differences are marked weak. Audio candidates use caption cue times when available; otherwise the scanner reports up to three spaced peaks from bounded local 2-second RMS analysis. RMS means audible activity only, not verified speech or importance. Pixel changes do not establish semantic relevance, and screen text is not assessed.
+
+Scan writes no image frames, includes no caption text or transcript, and never invokes Whisper. Use candidate reasons to choose explicit `transcript`, `visual`, or `combined` analysis. Keep `combined` when both modalities matter or evidence is uncertain. `--timestamps SEC,SEC,...` with `visual` or `combined` extracts only selected visual moments (up to eight). Frame-count reductions are a proxy; token savings have not been measured. Caption availability reflects downloader metadata and does not guarantee that a track can later be downloaded.
+
+### Rollback to Python
+
+The Python implementation remains in `engine/cli.py` with caption parsing in `engine/captions.py`. Run it with `python3 -m engine.cli extract "VIDEO_URL"`. To restore the Python plugin entry point, restore `engine/cli.py` and `skills/watch-short-videos/SKILL.md` from `tmp/cloud-python-reference-20261215` (commit `f55d16613cab709aa4e73012b3a6bd8a38311438`). That reference is preserved in the private transfer bundle alongside this feature branch. The Python CLI remains directly runnable at any time.
 
 ## ⚙️ Configuration
 
-- `--mode fast` is the default and samples up to 8 frames. Use `--mode full` for up to 24.
-- `--output` sets the cache directory. The default is `.watch-short-videos-cache/` under the working directory. Delete the cache directory you used to remove the downloaded media, frames, and manifests when no extraction is running.
-- Caption selection tries up to three tracks per source. Within each source, it prefers the media language, then original tracks, then English, then other available tracks.
+- `--mode fast` samples up to 8 frames; `--mode full` samples up to 24.
+- `--analysis combined` is the default and returns frames and speech data. `transcript` skips frames; `visual` skips captions and transcription.
+- `--output` sets the cache directory. Delete that directory to remove downloaded media, frames, and manifests.
+- Caption selection tries up to three tracks per source, preferring the media language, original tracks, English, then other available tracks. Missing captions can fall back to local Whisper when installed.
 
 ## 📚 Documentation
 
-- [Codex skill instructions](skills/watch-short-videos/SKILL.md) describe how the plugin turns frames and captions into a summary.
+- [Codex skill instructions](skills/watch-short-videos/SKILL.md) tell the agent to scan first, then request only the needed analysis.
 - [Clean README specification](https://github.com/wgtechlabs/clean-readme/blob/main/SPECIFICATION.md) defines this README’s structure.
 
 ## 🛠️ Development
@@ -57,10 +70,13 @@ The CLI prints the path to a JSON manifest with the video path, duration, frame 
 From the repository root, with FFmpeg and ffprobe on PATH:
 
 ```sh
+cargo fmt --all -- --check
+cargo test
+cargo build --release
 python3 -m unittest discover -s tests -v
 ```
 
-The offline suite uses a generated local video and controlled downloader responses. GitHub Actions runs the suite on Linux and macOS.
+The Rust and Python suites use local fixtures and do not contact video services. GitHub Actions runs both suites on Linux and macOS.
 
 ### Releases
 

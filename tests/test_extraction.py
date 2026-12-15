@@ -84,6 +84,60 @@ class ExtractionTests(unittest.TestCase):
                               URL, self.output)
         self.assertEqual((result["source"], result["language"]), ("creator", "es"))
 
+    def test_captionless_transcript_mode_uses_local_timestamped_transcript_without_frames(self):
+        self.create_video()
+        transcript = {"source": "local-whisper", "language": "en", "cues": [
+            {"start_seconds": 0.2, "end_seconds": 1.4, "text": "Hello from the video."},
+        ]}
+        with patch.object(cli.shutil, "which", return_value="present"), \
+                patch.object(cli, "get_captions", return_value=None), \
+                patch.object(cli, "transcribe_audio", return_value=(transcript, None)), \
+                patch.object(cli, "run", wraps=cli.run) as run:
+            path = cli.extract(URL, "fast", self.output, "transcript")
+        manifest = json.loads(path.read_text())
+        self.assertEqual(path.name, "context-transcript-fast.json")
+        self.assertEqual(manifest["analysis"], "transcript")
+        self.assertEqual(manifest["frames"], [])
+        self.assertEqual(manifest["audio_transcript"], transcript)
+        self.assertIsNone(manifest["captions"])
+        self.assertFalse(any("-frames:v" in call.args[0] for call in run.call_args_list))
+
+    def test_no_audio_is_reported_without_invoking_whisper(self):
+        self.create_video()
+        with patch.object(cli.shutil, "which", return_value="present") as which:
+            transcript, issue = cli.transcribe_audio(cli.run, self.cache / "video.mp4", self.cache)
+        self.assertIsNone(transcript)
+        self.assertIn("no audio stream", issue)
+        which.assert_called_once_with("whisper")
+
+    def test_local_transcription_parser_preserves_timestamped_text(self):
+        self.create_video()
+
+        def run(args, timeout=30):
+            if args[0] == "ffprobe":
+                if "-select_streams" in args:
+                    return '{"streams":[{"index":1}]}'
+                return cli.run(args, timeout=timeout)
+            if args[0] == "ffmpeg":
+                Path(args[-1]).write_bytes(b"wav")
+                return ""
+            if args[0] == "whisper":
+                output_dir = Path(args[args.index("--output_dir") + 1])
+                (output_dir / "audio.json").write_text(json.dumps({
+                    "language": "tl", "segments": [
+                        {"start": 1.25, "end": 2.75, "text": " Kumusta, this is Taglish. "},
+                    ],
+                }))
+                return ""
+            return cli.run(args, timeout=timeout)
+
+        with patch.object(cli.shutil, "which", return_value="whisper.exe"):
+            transcript, issue = cli.transcribe_audio(run, self.cache / "video.mp4", self.cache)
+        self.assertIsNone(issue)
+        self.assertEqual(transcript, {"source": "local-whisper", "language": "tl", "cues": [
+            {"start_seconds": 1.25, "end_seconds": 2.75, "text": "Kumusta, this is Taglish."},
+        ]})
+
     def test_failed_download_leaves_no_manifest_or_partial_video(self):
         def fail(args, timeout):
             template = args[args.index("-o") + 1]
